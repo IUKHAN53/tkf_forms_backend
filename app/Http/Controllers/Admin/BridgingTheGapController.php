@@ -314,26 +314,30 @@ class BridgingTheGapController extends Controller
 
         $record = BridgingTheGap::findOrFail($id);
 
-        // Store the file
+        // Keep a copy of every uploaded file (useful when an import fails)
         $file = $request->file('action_plan_file');
         $filename = 'action_plan_' . $record->unique_id . '_' . time() . '.' . $file->getClientOriginalExtension();
         $path = $file->storeAs('action_plans/bridging_the_gap', $filename, 'public');
 
-        // Update the record with the file path
-        $record->update([
-            'action_plan_file' => $path,
-        ]);
-
         // Parse the Excel file and extract action plans
         try {
             $importResult = $this->parseAndStoreActionPlans($record, $file->getRealPath());
+
+            // Only a successfully imported file becomes the record's action plan file.
+            $record->update(['action_plan_file' => $path]);
+
             $message = "Action plan uploaded successfully for record {$record->unique_id}. ";
             $message .= "Imported {$importResult['imported']} action items.";
             if ($importResult['skipped'] > 0) {
                 $message .= " Skipped {$importResult['skipped']} empty rows.";
             }
         } catch (\Exception $e) {
-            $error = "File uploaded but failed to parse action plans: " . $e->getMessage();
+            report($e);
+            // Don't show raw SQL to staff; database errors get a plain message.
+            $reason = $e instanceof \Illuminate\Database\QueryException
+                ? 'a value in the file could not be saved. Please check the file and try again.'
+                : $e->getMessage();
+            $error = "Action plans were not imported ({$record->unique_id}): {$reason} Existing action plans were left unchanged.";
             if ($request->ajax() || $request->expectsJson()) {
                 return response()->json(['success' => false, 'message' => $error], 422);
             }
@@ -367,11 +371,7 @@ class BridgingTheGapController extends Controller
         // correct fields.
         $map = $this->resolveActionPlanColumns($rows[0]);
 
-        // Delete existing action plans (with their activity pictures) for this
-        // record before importing new ones — an import replaces, it doesn't merge.
-        BridgingTheGapActionPlan::purge(BridgingTheGapActionPlan::where('bridging_the_gap_id', $record->id));
-
-        $imported = 0;
+        $items = [];
         $skipped = 0;
         $serialNumber = 1;
 
@@ -397,9 +397,7 @@ class BridgingTheGapController extends Controller
                 continue;
             }
 
-            // Create the action plan record
-            BridgingTheGapActionPlan::create([
-                'bridging_the_gap_id' => $record->id,
+            $items[] = [
                 'problem' => $problem,
                 'sub_cause' => $subCause ?: null,
                 'root_cause' => $rootCause ?: null,
@@ -408,10 +406,12 @@ class BridgingTheGapController extends Controller
                 'who_is_responsible' => $whoIsResponsible ?: null,
                 'timeline' => $timeline ?: null,
                 'serial_number' => $serialNumber++,
-            ]);
-
-            $imported++;
+            ];
         }
+
+        // An import replaces, it doesn't merge — but atomically, so a bad row
+        // leaves the record's existing plans (and their pictures) untouched.
+        $imported = BridgingTheGapActionPlan::replaceAll($record->id, $items);
 
         return [
             'imported' => $imported,
@@ -514,8 +514,8 @@ class BridgingTheGapController extends Controller
             'root_cause' => 'nullable|string',
             'solution' => 'nullable|string',
             'action_needed' => 'nullable|string',
-            'who_is_responsible' => 'nullable|string|max:255',
-            'timeline' => 'nullable|string|max:255',
+            'who_is_responsible' => 'nullable|string|max:5000',
+            'timeline' => 'nullable|string|max:5000',
             'implementation_status' => ['sometimes', 'required', Rule::in(array_keys(BridgingTheGapActionPlan::STATUSES))],
             'implementation_remarks' => 'nullable|string|max:5000',
         ];

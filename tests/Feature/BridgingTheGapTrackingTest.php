@@ -349,6 +349,68 @@ class BridgingTheGapTrackingTest extends TestCase
         $this->assertSame(0, BridgingTheGapActionPlan::count());
     }
 
+    /* ---------------------------- Excel import ---------------------------- */
+
+    /** Build an action-plan .xlsx (canonical header + rows) as an upload. */
+    private function actionPlanXlsx(array $rows): UploadedFile
+    {
+        $sheet = new \PhpOffice\PhpSpreadsheet\Spreadsheet();
+        $sheet->getActiveSheet()->fromArray(
+            array_merge([['Problem', 'Sub Cause', 'Root Cause', 'Solution', 'Action Needed', 'Responsible', 'Timeline']], $rows),
+            null,
+            'A1'
+        );
+        $path = tempnam(sys_get_temp_dir(), 'ap') . '.xlsx';
+        (new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($sheet))->save($path);
+
+        return new UploadedFile($path, 'plan.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true);
+    }
+
+    public function test_excel_import_keeps_long_responsible_and_timeline_text(): void
+    {
+        Storage::fake('public');
+        $session = BridgingTheGap::factory()->create();
+        $responsible = str_repeat('1) Vaccinator 2) LHW 3) Councillor 4) IIT team member. ', 6); // ~330 chars, > old 255 limit
+        $timeline = str_repeat('Within two weeks of the follow-up meeting. ', 7);
+
+        $this->postJson(route('admin.bridging-the-gap.upload-action-plan', $session->id), [
+            'action_plan_file' => $this->actionPlanXlsx([['Low coverage', null, null, 'Sessions', 'Arrange', $responsible, $timeline]]),
+        ])->assertOk()->assertJsonPath('success', true);
+
+        $plan = BridgingTheGapActionPlan::where('bridging_the_gap_id', $session->id)->sole();
+        $this->assertSame(trim($responsible), $plan->who_is_responsible);
+        $this->assertSame(trim($timeline), $plan->timeline);
+        $this->assertNotNull($session->fresh()->action_plan_file);
+    }
+
+    public function test_a_failed_import_leaves_existing_plans_and_pictures_untouched(): void
+    {
+        Storage::fake('public');
+        Storage::fake(BridgingTheGapActionPlanPhoto::DISK);
+        $session = BridgingTheGap::factory()->create(['action_plan_file' => 'action_plans/old.xlsx']);
+        $existing = BridgingTheGapActionPlan::create(['bridging_the_gap_id' => $session->id, 'problem' => 'Existing plan', 'serial_number' => 1, 'implementation_status' => 'completed']);
+        $photoId = $this->postJson(route('admin.bridging-the-gap.action-plan-photos.store', $existing->id), [
+            'photo' => UploadedFile::fake()->image('evidence.jpg'),
+        ])->json('photo.id');
+        $photoPath = BridgingTheGapActionPlanPhoto::findOrFail($photoId)->path;
+
+        // Make the second row fail at insert time, like the MySQL length error did.
+        BridgingTheGapActionPlan::creating(function ($plan) {
+            if ($plan->problem === 'Breaks the insert') {
+                throw new \RuntimeException('simulated insert failure');
+            }
+        });
+
+        $this->postJson(route('admin.bridging-the-gap.upload-action-plan', $session->id), [
+            'action_plan_file' => $this->actionPlanXlsx([['Fine row'], ['Breaks the insert']]),
+        ])->assertStatus(422)->assertJsonPath('success', false);
+
+        $this->assertSame(['Existing plan'], BridgingTheGapActionPlan::where('bridging_the_gap_id', $session->id)->pluck('problem')->all());
+        $this->assertSame('completed', $existing->fresh()->implementation_status);
+        Storage::disk(BridgingTheGapActionPlanPhoto::DISK)->assertExists($photoPath);
+        $this->assertSame('action_plans/old.xlsx', $session->fresh()->action_plan_file, 'A failed file must not replace the record\'s action plan file.');
+    }
+
     /* ---------------------------- UC dashboard ---------------------------- */
 
     public function test_uc_dashboard_lists_iit_members_and_plan_progress(): void

@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 
 class BridgingTheGapActionPlan extends Model
@@ -81,5 +82,33 @@ class BridgingTheGapActionPlan extends Model
         BridgingTheGapActionPlanPhoto::whereIn('action_plan_id', $ids)->delete();
 
         return static::whereIn('id', $ids)->delete();
+    }
+
+    /**
+     * Replace every action plan of a Bridging The Gap record in one transaction
+     * (used by the Excel import). If any insert fails, the old plans stay as
+     * they were; their picture files are deleted only after the commit.
+     *
+     * @param  array<int, array<string, mixed>>  $items  attribute arrays, without bridging_the_gap_id
+     */
+    public static function replaceAll(int $bridgingTheGapId, array $items): int
+    {
+        $oldIds = static::where('bridging_the_gap_id', $bridgingTheGapId)->pluck('id');
+        $oldPhotoPaths = BridgingTheGapActionPlanPhoto::whereIn('action_plan_id', $oldIds)->pluck('path');
+
+        DB::transaction(function () use ($bridgingTheGapId, $items, $oldIds) {
+            BridgingTheGapActionPlanPhoto::whereIn('action_plan_id', $oldIds)->delete();
+            static::whereIn('id', $oldIds)->delete();
+
+            foreach ($items as $item) {
+                static::create(array_merge($item, ['bridging_the_gap_id' => $bridgingTheGapId]));
+            }
+        });
+
+        foreach ($oldPhotoPaths as $path) {
+            Storage::disk(BridgingTheGapActionPlanPhoto::DISK)->delete($path);
+        }
+
+        return count($items);
     }
 }
